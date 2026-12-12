@@ -1,0 +1,479 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WaveRadar</title>
+<style>
+:root{color-scheme:dark;--bg:#0d2230;--panel:#153445;--line:#2d5668;--text:#eaf4f4;--dim:#9dbbc2;--amber:#ffc15e}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:16px/1.5 system-ui,sans-serif}
+main{max-width:640px;margin:auto;padding:24px 16px}
+header{text-align:center;padding:40px 0 24px;background:repeating-radial-gradient(circle at 50% 100%,transparent 0 33px,var(--line) 34px 35px)}
+h1{margin:0;font-size:2.8rem;text-shadow:0 0 12px var(--bg),0 0 12px var(--bg)}
+button{font:inherit;cursor:pointer;border-radius:8px;border:1px solid var(--line);background:var(--panel);color:var(--text);padding:10px 16px}
+button:focus-visible{outline:3px solid var(--amber)}
+.main{width:100%;background:var(--amber);color:var(--bg);border:0;font-weight:700;margin:16px 0}
+.profile{display:block;width:100%;text-align:left;margin-bottom:8px}
+small,p{color:var(--dim)}
+.bar{display:flex;gap:8px;flex-wrap:wrap}
+pre{background:#06131b;border:1px solid var(--line);border-radius:8px;padding:12px;height:55vh;overflow:auto;white-space:pre-wrap;font:14px/1.5 ui-monospace,monospace}
+input{font:inherit;width:100%;padding:10px;border-radius:8px;border:1px solid var(--line);background:var(--panel);color:var(--text)}
+.boxes{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+.boxes div{display:grid;place-items:center;min-height:88px;padding:8px;text-align:center;font-weight:700;border:2px solid var(--line);border-radius:8px;color:var(--dim)}
+.boxes .on{color:#06131b;border-color:transparent}
+#none.on{background:#4fe3e0}#rssi.on{background:#ffe14d}#pir.on{background:#c99bff}
+.feed{margin:16px 0;padding:12px;background:#06131b;border:1px solid var(--line);border-radius:8px}
+.feed img{display:block;width:100%;height:auto;image-rendering:pixelated}
+.feed a{display:inline-block;margin:4px;padding:8px 12px;border:1px solid var(--line);border-radius:8px;color:var(--text);text-decoration:none}
+.event-log{max-height:240px;overflow:auto;margin:8px 0;padding:0;list-style:none}
+.event-log li{padding:6px 0;border-bottom:1px solid var(--line)}
+.event-time{color:var(--dim);margin-right:8px;font-variant-numeric:tabular-nums}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+<section id="home">
+  <header><h1>WaveRadar</h1></header>
+  <button class="main" id="add">New device</button>
+  <p id="msg">Power on your ESP32-S3, then press New device.</p>
+  <div id="list"></div>
+</section>
+<section id="monitor" hidden>
+  <div class="bar">
+    <button id="back">Back</button>
+    <button id="connect">Connect</button>
+    <button id="rename">Rename</button>
+    <button id="remove">Remove</button>
+  </div>
+  <h2 id="title"></h2>
+  <p id="status" role="status"></p>
+  <div class="boxes">
+    <div id="none">No movement</div>
+    <div id="rssi">RSSI movement</div>
+    <div id="pir">PIR motion confirmed</div>
+  </div>
+  <section class="feed" aria-live="polite">
+    <strong>Movement events for <span id="eventDevice"></span></strong>
+    <ol id="movementLog" class="event-log"><li>No movement events yet.</li></ol>
+  </section>
+  <div class="feed">
+    <strong>Live computer-vision camera feed</strong>
+    <img id="frame" alt="Waiting for camera frames" hidden>
+    <p id="feedstatus">Connect to the ESP32 to receive camera frames.</p>
+    <p id="vision">Computer vision: waiting for camera status.</p>
+    <p id="personActivity">Person / walking estimate: waiting for a camera window.</p>
+    <p>Person and walking results are experimental motion-shape estimates, not reliable person recognition.</p>
+    <a id="downloadPhoto" hidden download="esp32s32-person-estimate.jpg">Download detected photo</a>
+    <a id="downloadVideo" hidden download="esp32s32-confirmed-video.webm">Download 5-second confirmed video</a>
+    <a href="https://drive.google.com/drive/folders/10HBEKacvd9sl5cO0qk0ddOPcI8NI1wAK?usp=sharing" target="_blank" rel="noopener">Open Google Drive folder</a>
+    <p>Save the photo or video above, then upload it in Drive. A folder-sharing link is not an automatic upload API.</p>
+  </div>
+  <p id="live"></p>
+  <section class="feed">
+    <strong>Serial monitor output — <span id="serialDevice"></span></strong>
+    <pre id="out" aria-live="polite"></pre>
+  </section>
+</section>
+</main>
+<script>
+const SERVICE = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
+const TX = '6e400003-b5a3-f393-e0a9-e50e24dcca9e';
+const CAMERA_TX = '6e400004-b5a3-f393-e0a9-e50e24dcca9e';
+const $ = id => document.getElementById(id);
+let devices = [], current = null;
+const live = {}, logs = {}, pendingFrames = {}, frameUrls = {}, photoUrls = {}, videoUrls = {}, lastFrameAt = {}, movementEvents = {}, movementLogRemainders = {}, movementEventRevisions = {}, renderedMovementRevisions = {}, cameraAvailable = {};
+const recordingCanvas = document.createElement('canvas');
+let mediaRecorder = null, recordingStream = null, recordingChunks = [], recordingDevice = null;
+let renderedMovementDevice = '';
+try { devices = JSON.parse(localStorage.getItem('waveradar-ble')) || []; } catch (e) {}
+
+const profileKey = device => device.id || device.ble;
+
+function save() {
+  try { localStorage.setItem('waveradar-ble', JSON.stringify(devices)); }
+  catch (e) { $('msg').textContent = 'This browser can’t save profiles.'; }
+}
+function render() {
+  $('list').replaceChildren(...devices.map(d => {
+    const b = document.createElement('button');
+    b.className = 'profile';
+    b.textContent = d.name + (d.name === d.ble ? '' : ' (' + d.ble + ')');
+    b.onclick = () => { open(d); if (!live[profileKey(d)]?.gatt.connected) connect(d); };
+    return b;
+  }));
+}
+function appendMovementEvents(deviceName, chunk) {
+  const lines = ((movementLogRemainders[deviceName] || '') + chunk).split(/\r?\n/);
+  movementLogRemainders[deviceName] = lines.pop() || '';
+  const events = movementEvents[deviceName] || (movementEvents[deviceName] = []);
+  for (const line of lines) {
+    let message = '';
+    const rssiMovement = line.match(
+      /RSSI (-?\d+) dBm \| recent range (\d+) dB \| SIGNAL ACTIVITY detected/
+    );
+    const pirConfirmation = line.match(/Fresh PIR rising edge (\d+) ms after RSSI/);
+    const visionMotion = line.match(
+      /\[CAMERA\] Motion detected \(person-like region, (\d+)% changed samples\)/
+    );
+    const personEstimate = line.match(
+      /\[VISION\] Person-like motion estimate: detected; walking: (yes|no)/
+    );
+    if (rssiMovement) {
+      message = `RSSI movement detected: ${rssiMovement[1]} dBm, ${rssiMovement[2]} dB range.`;
+    } else if (line.includes('confirmed by HC-SR501')) {
+      message = pirConfirmation
+        ? `PIR confirmed RSSI movement after ${pirConfirmation[1]} ms.`
+        : 'PIR confirmed the RSSI movement.';
+    } else if (line.includes('did not confirm RSSI activity')) {
+      message = 'PIR confirmation timed out; RSSI event not confirmed.';
+    } else if (personEstimate) {
+      message = `Person-like estimate confirmed; walking: ${personEstimate[1]} (experimental).`;
+    } else if (visionMotion) {
+      message = `Vision detected a person-like motion candidate (${visionMotion[1]}% changed samples; experimental).`;
+    } else if (line.includes('[VISION] Person-like motion estimate: not detected')) {
+      message = 'Vision found no person-like motion candidate (experimental).';
+    } else if (line.includes('[VISION] Person estimate unavailable')) {
+      message = 'Vision estimate unavailable; camera did not initialize.';
+    } else if (line.includes('signal is stable again')) {
+      message = 'RSSI movement cleared.';
+    }
+    if (message) {
+      events.push({ time: new Date().toLocaleTimeString(), message });
+      movementEventRevisions[deviceName] =
+        (movementEventRevisions[deviceName] || 0) + 1;
+    }
+  }
+  if (events.length > 100) events.splice(0, events.length - 100);
+}
+// Reads the latest values out of the messages that main.cpp prints
+function summary(text) {
+  const last = re => [...text.matchAll(re)].pop();
+  const rssi = last(/RSSI (-?\d+) dBm \| recent range (\d+) dB/g);
+  const pir = last(/\[PIR\] Debounced state=(\w+)/g);
+  return 'PIR sensor: ' + (pir ? pir[1].toLowerCase() : '--') +
+    ', RSSI: ' + (rssi ? rssi[1] + ' dBm, range: ' + rssi[2] + ' dB' : '--');
+}
+// Derive the active indicator from this device's serial messages in order.
+function movement(text) {
+  let state = 'none';
+  const lines = text.split(/\r?\n/);
+  if (text && !text.endsWith('\n')) lines.pop();
+  for (const line of lines) {
+    if (line.includes('SIGNAL ACTIVITY detected') ||
+        line.includes('variation detected')) {
+      state = 'rssi';
+    } else if (line.includes('confirmed by HC-SR501')) {
+      state = 'pir';
+    } else if (line.includes('variation continues')) {
+      if (state !== 'pir') state = 'rssi';
+    } else if (line.includes('did not confirm RSSI activity') ||
+               line.includes('activity remains unconfirmed') ||
+               line.includes('stable again') ||
+               line.includes('no significant signal variation') ||
+               line.includes('history reset')) {
+      state = 'none';
+    }
+  }
+  return state;
+}
+function cameraMotion(text) {
+  let detected = false;
+  for (const [message] of text.matchAll(/\[CAMERA\] Motion (detected|cleared)/g)) {
+    detected = message.endsWith('detected');
+  }
+  return detected ? 'Computer vision: person-like motion candidate.' : 'Computer vision: no person-like motion candidate.';
+}
+function personActivity(text) {
+  const detectedAt = text.lastIndexOf('[VISION] Person-like motion estimate: detected; walking: ');
+  const notDetectedAt = text.lastIndexOf('[VISION] Person-like motion estimate: not detected');
+  const missedAt = text.lastIndexOf('[VISION] Person-like motion not detected; photo skipped.');
+  if (Math.max(notDetectedAt, missedAt) > detectedAt) {
+    return 'No person-like motion candidate detected (experimental); photo skipped.';
+  }
+  if (detectedAt >= 0) {
+    const result = text.slice(detectedAt).match(/walking: (yes|no) \(experimental\)/);
+    if (result) return 'Person-like motion estimate: detected; walking estimate: ' +
+      (result[1] === 'yes' ? 'walking.' : 'not walking.');
+  }
+  return 'Person / walking estimate: waiting for enough camera frames.';
+}
+function startVideoRecording(deviceName) {
+  if (mediaRecorder?.state === 'recording' || !recordingCanvas.captureStream ||
+      typeof MediaRecorder === 'undefined') return;
+  recordingCanvas.width = 160;
+  recordingCanvas.height = 120;
+  recordingStream = recordingCanvas.captureStream(0);
+  recordingChunks = [];
+  recordingDevice = deviceName;
+  mediaRecorder = new MediaRecorder(recordingStream);
+  mediaRecorder.ondataavailable = event => {
+    if (event.data.size) recordingChunks.push(event.data);
+  };
+  mediaRecorder.onstop = () => {
+    const video = new Blob(recordingChunks, { type: mediaRecorder.mimeType || 'video/webm' });
+    const oldUrl = videoUrls[recordingDevice];
+    videoUrls[recordingDevice] = URL.createObjectURL(video);
+    if (oldUrl) URL.revokeObjectURL(oldUrl);
+    recordingStream?.getTracks().forEach(track => track.stop());
+    recordingStream = null;
+    mediaRecorder = null;
+    if (current && profileKey(current) === recordingDevice) show();
+  };
+  mediaRecorder.start(250);
+}
+function stopVideoRecording() {
+  if (mediaRecorder?.state === 'recording') mediaRecorder.stop();
+}
+function updateRecordingWindow(deviceName) {
+  const text = logs[deviceName] || '';
+  const start = text.lastIndexOf('[CAMERA] 5-second PIR-confirmed video started.');
+  const end = text.lastIndexOf('[CAMERA] 5-second PIR-confirmed video ended.');
+  if (start > end) startVideoRecording(deviceName);
+  else if (end > start) stopVideoRecording();
+}
+function show() {
+  if (!current) return;
+  const key = profileKey(current);
+  const connected = live[key]?.gatt.connected;
+  const hasCameraChannel = cameraAvailable[key] !== false;
+  $('status').textContent = connected
+    ? hasCameraChannel ? 'Connected' : 'Connected (serial-only firmware)'
+    : 'Not connected. Press Connect.';
+  const out = $('out');
+  out.textContent = logs[key] || '';
+  $('serialDevice').textContent = current.name;
+  $('eventDevice').textContent = current.name + ' (' + current.ble + ')';
+  const movementRevision = movementEventRevisions[key] || 0;
+  if (renderedMovementDevice !== key ||
+      renderedMovementRevisions[key] !== movementRevision) {
+    const eventList = $('movementLog');
+    const events = movementEvents[key] || [];
+    const eventItems = events.slice(-50).map(event => {
+      const item = document.createElement('li');
+      const time = document.createElement('span');
+      time.className = 'event-time';
+      time.textContent = event.time;
+      item.append(time, document.createTextNode(event.message));
+      return item;
+    });
+    if (!eventItems.length) {
+      const empty = document.createElement('li');
+      empty.textContent = 'No movement events yet.';
+      eventItems.push(empty);
+    }
+    eventList.replaceChildren(...eventItems);
+    eventList.scrollTop = eventList.scrollHeight;
+    renderedMovementDevice = key;
+    renderedMovementRevisions[key] = movementRevision;
+  }
+  $('live').textContent = summary(out.textContent);
+  $('vision').textContent = hasCameraChannel
+    ? cameraMotion(out.textContent)
+    : 'Computer vision unavailable: this firmware exposes serial only.';
+  $('personActivity').textContent = hasCameraChannel
+    ? personActivity(out.textContent)
+    : 'Person / walking estimate unavailable: no camera channel.';
+  const lit = connected ? movement(out.textContent) : '';
+  for (const id of ['none', 'rssi', 'pir']) $(id).classList.toggle('on', id === lit);
+  const previewStart = out.textContent.lastIndexOf('[CAMERA] RSSI-triggered computer vision active for 4 seconds.');
+  const videoStart = out.textContent.lastIndexOf('[CAMERA] 5-second PIR-confirmed video started.');
+  const previewEnd = out.textContent.lastIndexOf('[CAMERA] RSSI camera preview ended.');
+  const videoEnd = out.textContent.lastIndexOf('[CAMERA] 5-second PIR-confirmed video ended.');
+  const feedActive = hasCameraChannel &&
+    Math.max(previewStart, videoStart) > Math.max(previewEnd, videoEnd);
+  if (!feedActive) lastFrameAt[key] = 0;
+  const frameUrl = frameUrls[key] || '';
+  const frameIsFresh = feedActive && frameUrl &&
+    Date.now() - lastFrameAt[key] < 2000;
+  const displayedFrameUrl = frameIsFresh ? frameUrl : '';
+  if ($('frame').dataset.url !== displayedFrameUrl) {
+    $('frame').dataset.url = displayedFrameUrl;
+    if (displayedFrameUrl) {
+      $('frame').src = displayedFrameUrl;
+      $('frame').hidden = false;
+    } else {
+      $('frame').removeAttribute('src');
+      $('frame').hidden = true;
+    }
+  }
+  $('feedstatus').textContent = !hasCameraChannel
+    ? 'This ESP32 exposes serial output only; no camera feed is available.'
+    : !feedActive
+    ? 'Camera window off.'
+    : frameIsFresh
+    ? 'Receiving best-effort 25 FPS JPEG frames over Bluetooth; actual rate depends on BLE throughput.'
+      : connected ? 'Camera window active; waiting for fresh frames.' : 'Connect to the ESP32 to receive camera frames.';
+  const photoUrl = photoUrls[key] || '';
+  $('downloadPhoto').hidden = !photoUrl;
+  if (photoUrl) $('downloadPhoto').href = photoUrl;
+  const videoUrl = videoUrls[key] || '';
+  $('downloadVideo').hidden = !videoUrl;
+  if (videoUrl) $('downloadVideo').href = videoUrl;
+  out.scrollTop = out.scrollHeight;
+}
+function choose(filters) {
+  if (!navigator.bluetooth) throw new Error('Use Chrome or Edge with Bluetooth turned on.');
+  return navigator.bluetooth.requestDevice({ filters, optionalServices: [SERVICE] });
+}
+function receiveCameraFrame(deviceName, value) {
+  if (value.byteLength < 8) return;
+  const packet = new DataView(value.buffer, value.byteOffset, value.byteLength);
+  const frameType = packet.getUint8(1);
+  if (packet.getUint8(0) !== 0x52 ||
+      (frameType !== 0x43 && frameType !== 0x50)) return;
+  const sequence = packet.getUint16(2, true);
+  const chunkIndex = packet.getUint16(4, true);
+  const chunkCount = packet.getUint16(6, true);
+  if (chunkCount === 0 || chunkIndex >= chunkCount) return;
+
+  let frame = pendingFrames[deviceName];
+  if (!frame || frame.sequence !== sequence || frame.chunkCount !== chunkCount ||
+      frame.frameType !== frameType) {
+    frame = pendingFrames[deviceName] = {
+      sequence, chunkCount, frameType, received: 0, chunks: new Array(chunkCount)
+    };
+  }
+  if (!frame.chunks[chunkIndex]) {
+    frame.chunks[chunkIndex] = new Uint8Array(
+      value.buffer.slice(value.byteOffset + 8, value.byteOffset + value.byteLength)
+    );
+    frame.received++;
+  }
+  if (frame.received !== frame.chunkCount) return;
+
+  const jpegLength = frame.chunks.reduce((total, chunk) => total + chunk.length, 0);
+  const jpeg = new Uint8Array(jpegLength);
+  let offset = 0;
+  for (const chunk of frame.chunks) {
+    jpeg.set(chunk, offset);
+    offset += chunk.length;
+  }
+  const imageUrl = URL.createObjectURL(new Blob([jpeg], { type: 'image/jpeg' }));
+  const previousUrl = frameType === 0x50 ? photoUrls[deviceName] : frameUrls[deviceName];
+  if (frameType === 0x50) {
+    photoUrls[deviceName] = imageUrl;
+  } else {
+    frameUrls[deviceName] = imageUrl;
+    lastFrameAt[deviceName] = Date.now();
+    const image = new Image();
+    image.onload = () => {
+      recordingCanvas.width = image.naturalWidth;
+      recordingCanvas.height = image.naturalHeight;
+      recordingCanvas.getContext('2d').drawImage(image, 0, 0);
+      const track = recordingStream?.getVideoTracks()[0];
+      if (track?.requestFrame) track.requestFrame();
+    };
+    image.src = imageUrl;
+  }
+  delete pendingFrames[deviceName];
+  if (previousUrl) setTimeout(() => URL.revokeObjectURL(previousUrl), 1000);
+  if (current && profileKey(current) === deviceName) show();
+}
+async function attach(dev) {
+  const key = dev.id || dev.name;
+  const gatt = await dev.gatt.connect();
+  const service = await gatt.getPrimaryService(SERVICE);
+  const tx = await service.getCharacteristic(TX);
+  let camera = null;
+  try {
+    camera = await service.getCharacteristic(CAMERA_TX);
+  } catch (error) {
+    if (!(error instanceof DOMException) || error.name !== 'NotFoundError') {
+      throw error;
+    }
+  }
+  const decoder = new TextDecoder();
+  tx.oncharacteristicvaluechanged = e => {
+    const chunk = decoder.decode(e.target.value, { stream: true });
+    logs[key] = ((logs[key] || '') + chunk).slice(-20000);
+    appendMovementEvents(key, chunk);
+    updateRecordingWindow(key);
+    if (current && profileKey(current) === key) show();
+  };
+  await tx.startNotifications();
+  if (camera) {
+    camera.oncharacteristicvaluechanged = e => {
+      receiveCameraFrame(key, e.target.value);
+    };
+    await camera.startNotifications();
+  }
+  dev.ongattserverdisconnected = show;
+  live[key] = dev;
+  cameraAvailable[key] = camera !== null;
+}
+async function connect(d) {
+  $('status').textContent = 'Connecting…';
+  try {
+    const key = profileKey(d);
+    const knownDevice = live[key];
+    if (knownDevice?.gatt.connected) {
+      show();
+      return;
+    }
+    const dev = knownDevice || await choose([{ name: d.ble }]);
+    if (d.id && dev.id !== d.id) {
+      throw new Error('Selected ESP32 does not match this saved profile.');
+    }
+    await attach(dev);
+    if (!d.id) {
+      d.id = dev.id;
+      save();
+    }
+    show();
+  } catch (e) {
+    $('status').textContent = 'Couldn’t connect. ' + e.message;
+  }
+}
+$('add').onclick = async () => {
+  try {
+    const dev = await choose([{ namePrefix: 'esp32' }, { services: [SERVICE] }]);
+    $('msg').textContent = 'Connecting…';
+    await attach(dev);
+    let profile = devices.find(d => d.id === dev.id);
+    if (!profile) {
+      const sameNameCount = devices.filter(d => d.ble === dev.name).length;
+      const name = sameNameCount ? `${dev.name} (${sameNameCount + 1})` : dev.name;
+      profile = { id: dev.id, ble: dev.name, name };
+      devices.push(profile);
+    }
+    $('msg').textContent = profile.name + ' added.';
+    save(); render();
+  } catch (e) {
+    $('msg').textContent = 'No device added. ' + e.message;
+  }
+};
+function open(d) {
+  current = d;
+  $('home').hidden = true;
+  $('monitor').hidden = false;
+  $('title').textContent = d.name;
+  show();
+}
+function home() {
+  current = null;
+  $('monitor').hidden = true;
+  $('home').hidden = false;
+  render();
+}
+$('back').onclick = home;
+$('connect').onclick = () => connect(current);
+$('rename').onclick = () => {
+  const name = prompt('Name this device', current.name);
+  if (name && name.trim()) {
+    current.name = $('title').textContent = name.trim();
+    save();
+  }
+};
+$('remove').onclick = () => {
+  if (!confirm('Remove ' + current.name + '?')) return;
+  live[profileKey(current)]?.gatt.disconnect();
+  devices = devices.filter(d => d !== current);
+  save(); home();
+};
+setInterval(() => { if (current) show(); }, 500);
+render();
+</script>
+</body>
+</html>
