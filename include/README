@@ -1,116 +1,62 @@
-# ESP32-S3 Wi-Fi CSI Motion Activity Monitor
+`camera_pins.h` contains the default camera GPIO map for a common ESP32-S3-CAM
+OV2640 board. The RoboticsBD N16R8 listing specifies an OV2640 but does not
+provide a camera GPIO table. Verify the mapping against the board documentation
+before uploading.
+Also check that camera pins do not overlap the firmware's RGB LED (GPIO 48) or
+PIR input (GPIO 3).
 
-This project uses Wi-Fi Channel State Information (CSI) on an ESP32-S3 N16R8
-to detect radio-channel motion. The onboard RGB LED indicates Wi-Fi scanning,
-CSI calibration, quiet state, and detected motion.
+The firmware uses the ESP32 camera driver and a small grayscale frame-difference
+detector. It does not use desktop OpenCV, which is not supported as a regular
+Arduino library on the ESP32-S3. RSSI activity starts a four-second computer-
+vision window. If the PIR sensor on GPIO 3 confirms within 0.8 seconds, the
+status LED turns purple, the vision analysis runs for two seconds, and the live
+camera feed/video runs for five seconds.
+The dashboard at
+`http://192.168.4.1/` displays the latest PIR-confirmed photo from `/photo`.
+The PIR confirms motion, but neither PIR nor frame differencing identifies a
+person. A snapshot is captured only when the experimental person-like motion
+heuristic reports a candidate.
+Serial logs are mirrored to native USB CDC and UART0 at 115200 baud.
 
-## What it does
+RSSI monitoring uses a three-sample window and triggers on one window with a
+range of at least 3 dB. Activity clears after three consecutive windows at or
+below 2 dB once PIR has confirmed or the confirmation period has expired. A
+GPIO interrupt latches PIR rising edges so a Wi-Fi scan cannot miss a trigger.
+A fresh PIR rising edge within 0.8 seconds after the RSSI trigger confirms it.
+Edges that happen before RSSI detection, or a debounced HIGH state without a
+new rising edge, cannot confirm it. On timeout, the LED returns to cyan and
+WaveRadar clears the pending RSSI indicator. RSSI scans are normally scheduled
+every 100 ms, continue during the four-second RSSI preview, and pause during
+PIR-confirmed video to prioritize frames.
 
-1. Scans nearby 2.4 GHz Wi-Fi networks without connecting to them.
-2. Selects the strongest visible access point whose SSID exactly matches
-   `Area 51`, then monitors its BSSID and Wi-Fi channel.
-3. Collects CSI from received packets and compares subcarrier variation with
-   a quiet-room calibration.
-4. Detects motion from subcarrier and common-mode CSI changes.
-5. Shows the current scan, calibration, or motion state on the onboard RGB LED.
+BLE advertises as `esp32s32` using the Nordic UART service:
 
-The AP must be visible and sending packets on 2.4 GHz. The ESP32 does not
-connect to the AP. RSSI is only a rough signal-strength estimate, not a
-reliable distance measurement.
+- Subscribe to `6e400003-b5a3-f393-e0a9-e50e24dcca9e` for serial log text.
+- Subscribe to `6e400004-b5a3-f393-e0a9-e50e24dcca9e` for the live computer
+  vision feed (target 25 FPS, best-effort over BLE during the four-second RSSI
+  window and five-second PIR-confirmed video window) and person-estimate
+  snapshots. Actual FPS depends on BLE throughput and may be lower.
+  Snapshots captured before a BLE client subscribes remain queued.
 
-## Hardware and project configuration
+The experimental person/walking result uses the shape and center movement of
+changed grayscale regions; it is not a trained person detector and can
+misclassify. The motion indicator uses the same person-like shape filter to
+reduce false movement reports from broad image changes. Analysis stops two
+seconds after PIR confirmation, even though the five-second video continues.
+The firmware reports a person-like candidate or no candidate; this is an
+estimate, not reliable human recognition. The snapshot is taken only after a
+person-like region is estimated. WaveRadar records the confirmed five-second
+camera window as a WebM clip and provides downloads for the clip and any
+person-estimate snapshot. The four-second RSSI-only vision preview is not
+included in the video. Its Google Drive link
+opens the folder for manual upload; automatic uploads require a separate
+authenticated endpoint.
 
-- Target: ESP32-S3 with 16 MB flash and 8 MB OPI PSRAM (N16R8).
-- PlatformIO environment: `esp32-s3-devkitc-1`.
-- Serial baud rate: `115200`.
-- RGB LED default data pin: GPIO 48 (`RGB_LED_PIN` can be overridden at build
-  time if the particular board uses a different pin).
-- The NeoPixel dependency and flash/PSRAM settings are configured in
-  `platformio.ini`.
+WaveRadar keeps a timestamped movement event log per connected ESP32 profile,
+including RSSI detections, PIR confirmations, and person-like vision results.
 
-Build and upload from the PlatformIO project directory:
-
-```text
-pio run
-pio run -t upload
-pio device monitor
-```
-
-In VS Code, the equivalent actions are PlatformIO **Build**, **Upload**, and
-**Monitor**.
-
-## Calibration and detection
-
-At startup, and whenever recalibration is requested, keep the monitored area
-as still as possible. Calibration collects at least 40 CSI variance windows
-and lasts at least 6 seconds. The monitor builds a per-subcarrier noise
-baseline during this period.
-
-The current detector:
-
-- Computes CSI magnitude variation over a 4-packet window for quicker response.
-- Evaluates 47 active subcarriers, updating the rolling analysis for each new
-  CSI packet.
-- Tracks the log of the packet's average CSI magnitude separately. This
-  common-mode channel feature preserves overall fading changes that per-packet
-  subcarrier normalization would otherwise remove.
-- Counts a subcarrier as active when its standard deviation is at least 2 times
-  its calibrated noise deviation above baseline, with a minimum absolute rise
-  of 0.025 in normalized magnitude.
-- Reports a candidate if at least 8 subcarriers are active with a
-  top-subcarrier ratio of at least 1.70, or if the common-mode ratio is at
-  least 1.50 and exceeds its calibrated noise threshold.
-- Requires a candidate in 2 of 3 updates before reporting motion-like
-  activity.
-- Tracks peaks in a combined CSI activity score. It reports a
-  `gait-like cadence` only after repeated peaks have consistent intervals
-  between 350 and 1300 ms.
-- Adapts the quiet baseline only when at most 3 subcarriers are active and the
-  top-subcarrier ratio is at most 1.55.
-- Clears the motion indication 250 ms after the last qualifying motion
-  window. Intermittent qualifying windows during movement refresh this timer.
-
-These are heuristic thresholds, not a person-recognition algorithm. CSI can
-detect channel changes but cannot reliably distinguish a person from a moving
-chair or other object. The cadence check means repeated periodic motion, not
-confirmed human walking. Room layout, AP traffic, antenna orientation,
-Wi-Fi interference, and calibration conditions affect results.
-
-## RGB LED states
-
-- **Green:** scanning nearby Wi-Fi networks.
-- **Blue:** calibrating CSI; keep the area still.
-- **Cyan:** no movement detected.
-- **Red:** CSI movement detected.
-
-The LED is an activity indicator, not a safety or security alarm.
-
-## Serial Monitor commands and output
-
-Set the Serial Monitor to **115200 baud** and send each command with a newline
-(press Enter). These are Serial Monitor keyboard commands, not physical
-buttons:
-
-- `c` — recalibrate the CSI baseline using the current access point. Keep the
-  area still while the LED is blue. Uppercase `C` also works. `r`/`R` remain
-  accepted as compatibility aliases.
-- `l` — scan again and select the strongest visible `Area 51` access point.
-  Uppercase `L` also works.
-
-The Serial Monitor runs at **115200 baud**. Example event output:
-
-```text
-[CSI] Movement detected.
-[STATUS] CANDIDATE | CSI subcarriers=... | ratio=... | common-mode=... | std-dev rise=... | gait-like cadence=repeating
-[CSI] Movement cleared; no movement detected.
-```
-
-Status lines show CSI metrics and whether a gait-like cadence has been
-observed. `No recent CSI packets` means no CSI from the selected AP has
-arrived recently; check that the AP is powered, visible, and operating on
-2.4 GHz.
-
-## Header files
-
-The `include` directory is where project-specific shared C/C++ declarations
-and header files belong. Include a header from source code with `#include`.
+Camera notifications contain binary JPEG fragments. Each packet starts with
+`RC` for live frames or `RP` for a snapshot, then little-endian 16-bit frame
+sequence, chunk index, and chunk count; the remaining bytes are JPEG data.
+Reassemble all chunks for a sequence in index order. The device requests a
+247-byte BLE MTU; the client may negotiate a smaller one.
