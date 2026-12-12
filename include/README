@@ -1,0 +1,116 @@
+# ESP32-S3 Wi-Fi CSI Motion Activity Monitor
+
+This project uses Wi-Fi Channel State Information (CSI) on an ESP32-S3 N16R8
+to detect radio-channel motion. The onboard RGB LED indicates Wi-Fi scanning,
+CSI calibration, quiet state, and detected motion.
+
+## What it does
+
+1. Scans nearby 2.4 GHz Wi-Fi networks without connecting to them.
+2. Selects the strongest visible access point whose SSID exactly matches
+   `Area 51`, then monitors its BSSID and Wi-Fi channel.
+3. Collects CSI from received packets and compares subcarrier variation with
+   a quiet-room calibration.
+4. Detects motion from subcarrier and common-mode CSI changes.
+5. Shows the current scan, calibration, or motion state on the onboard RGB LED.
+
+The AP must be visible and sending packets on 2.4 GHz. The ESP32 does not
+connect to the AP. RSSI is only a rough signal-strength estimate, not a
+reliable distance measurement.
+
+## Hardware and project configuration
+
+- Target: ESP32-S3 with 16 MB flash and 8 MB OPI PSRAM (N16R8).
+- PlatformIO environment: `esp32-s3-devkitc-1`.
+- Serial baud rate: `115200`.
+- RGB LED default data pin: GPIO 48 (`RGB_LED_PIN` can be overridden at build
+  time if the particular board uses a different pin).
+- The NeoPixel dependency and flash/PSRAM settings are configured in
+  `platformio.ini`.
+
+Build and upload from the PlatformIO project directory:
+
+```text
+pio run
+pio run -t upload
+pio device monitor
+```
+
+In VS Code, the equivalent actions are PlatformIO **Build**, **Upload**, and
+**Monitor**.
+
+## Calibration and detection
+
+At startup, and whenever recalibration is requested, keep the monitored area
+as still as possible. Calibration collects at least 40 CSI variance windows
+and lasts at least 6 seconds. The monitor builds a per-subcarrier noise
+baseline during this period.
+
+The current detector:
+
+- Computes CSI magnitude variation over a 4-packet window for quicker response.
+- Evaluates 47 active subcarriers, updating the rolling analysis for each new
+  CSI packet.
+- Tracks the log of the packet's average CSI magnitude separately. This
+  common-mode channel feature preserves overall fading changes that per-packet
+  subcarrier normalization would otherwise remove.
+- Counts a subcarrier as active when its standard deviation is at least 2 times
+  its calibrated noise deviation above baseline, with a minimum absolute rise
+  of 0.025 in normalized magnitude.
+- Reports a candidate if at least 8 subcarriers are active with a
+  top-subcarrier ratio of at least 1.70, or if the common-mode ratio is at
+  least 1.50 and exceeds its calibrated noise threshold.
+- Requires a candidate in 2 of 3 updates before reporting motion-like
+  activity.
+- Tracks peaks in a combined CSI activity score. It reports a
+  `gait-like cadence` only after repeated peaks have consistent intervals
+  between 350 and 1300 ms.
+- Adapts the quiet baseline only when at most 3 subcarriers are active and the
+  top-subcarrier ratio is at most 1.55.
+- Clears the motion indication 250 ms after the last qualifying motion
+  window. Intermittent qualifying windows during movement refresh this timer.
+
+These are heuristic thresholds, not a person-recognition algorithm. CSI can
+detect channel changes but cannot reliably distinguish a person from a moving
+chair or other object. The cadence check means repeated periodic motion, not
+confirmed human walking. Room layout, AP traffic, antenna orientation,
+Wi-Fi interference, and calibration conditions affect results.
+
+## RGB LED states
+
+- **Green:** scanning nearby Wi-Fi networks.
+- **Blue:** calibrating CSI; keep the area still.
+- **Cyan:** no movement detected.
+- **Red:** CSI movement detected.
+
+The LED is an activity indicator, not a safety or security alarm.
+
+## Serial Monitor commands and output
+
+Set the Serial Monitor to **115200 baud** and send each command with a newline
+(press Enter). These are Serial Monitor keyboard commands, not physical
+buttons:
+
+- `c` — recalibrate the CSI baseline using the current access point. Keep the
+  area still while the LED is blue. Uppercase `C` also works. `r`/`R` remain
+  accepted as compatibility aliases.
+- `l` — scan again and select the strongest visible `Area 51` access point.
+  Uppercase `L` also works.
+
+The Serial Monitor runs at **115200 baud**. Example event output:
+
+```text
+[CSI] Movement detected.
+[STATUS] CANDIDATE | CSI subcarriers=... | ratio=... | common-mode=... | std-dev rise=... | gait-like cadence=repeating
+[CSI] Movement cleared; no movement detected.
+```
+
+Status lines show CSI metrics and whether a gait-like cadence has been
+observed. `No recent CSI packets` means no CSI from the selected AP has
+arrived recently; check that the AP is powered, visible, and operating on
+2.4 GHz.
+
+## Header files
+
+The `include` directory is where project-specific shared C/C++ declarations
+and header files belong. Include a header from source code with `#include`.
